@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
+import time
+from datetime import datetime, timedelta
 
 import discord
 from discord import app_commands as ac
@@ -15,12 +17,15 @@ from raid import (
     CAPS,
     DPS,
     JOB_MENUS,
+    KST,
     NAMES,
     SUP,
     Raid,
     Store,
     UserError,
     character_name,
+    departure_text,
+    parse_departure,
 )
 
 NO_PINGS = discord.AllowedMentions.none()
@@ -28,7 +33,7 @@ CONFIRM_SECONDS = 1
 BASIC_PERMS = discord.Permissions(
     view_channel=True, send_messages=True, embed_links=True, read_message_history=True
 )
-CMD = "/모집 총인원:8인 레이드:에기르 하드"
+CMD = "/모집 총인원:8인 종류:레이드모집 레이드:에기르 하드"
 
 
 def invite_url(app_id: int, guild_id: int) -> str:
@@ -54,16 +59,23 @@ def make_card(r: Raid) -> discord.Embed:
     if r.closed:
         title, sub = "🔒 모집 종료", "공대장이 모집을 종료했어요."
     elif r.left == 0:
-        title, sub = "✅ 모집 완료", "**정원이 찼어요. 출발 준비해 주세요!**"
+        title = "✅ 모집 완료"
+        sub = (
+            "**정원이 찼어요. 출발 준비해 주세요!**"
+            if not r.start_at
+            else "**레이드 모집이 완료됐어요.**"
+        )
     else:
-        title = "🔥 막차 한 자리" if r.left == 1 else "⚡ 모바출"
+        title = "📅 레이드 모집" if r.start_at else ("🔥 막차 한 자리" if r.left == 1 else "⚡ 모바출")
         parts = []
         for role, label in ((DPS, "⚔️ 딜러"), (SUP, "💚 서폿")):
             vacancy = r.free(role)
             parts.append(f"{label} {vacancy}명" if vacancy else f"{label} 마감")
         sub = "**" + "　┃　".join(parts) + "**"
         call = {1: "한 분만 더", 2: "두 분만 더", 3: "세 분만 더"}.get(r.left, f"{r.left}명 더")
-        sub += f"\n{call} 오시면 바로 출발해요!"
+        sub += f"\n{call} 오시면 " + ("정원이 차요!" if r.start_at else "바로 출발해요!")
+    if r.start_at:
+        sub = f"**📅 {departure_text(r.start_at)} 출발** (한국 시간) · <t:{r.start_at}:R>\n" + sub
     e = discord.Embed(title=f"{title}  ┃  {safe_text(r.name)}", description=sub, color=r.color)
     e.add_field(name="공격대 인원", value=f"**{r.filled} / {r.size}명**")
     e.add_field(name="공대장", value=f"<@{r.host}>")
@@ -80,13 +92,18 @@ def make_card(r: Raid) -> discord.Embed:
                 # 캐릭터 이름과 원정대 목록은 공개 카드에 넣지 않는다.
                 value = r.powers.get(uid)
                 power = (
-                    str(value) if value is not None else ("확인 불가" if uid in r.characters else "미조회")
+                    str(value)
+                    if value is not None
+                    else ("확인 불가" if uid in r.characters else "미조회")
                 )
                 line = f"{display} / {job} / 전투력 {power}"
                 names.append(line)
-        reserved = maximum - r.free(role) - len(names)
+        guests = r.public_count(role)
+        reserved = maximum - r.free(role) - len(names) - guests
         if reserved:
             names.insert(0, f"기존 인원 {reserved}명")
+        if guests:
+            names.append(f"👥 공팟 {NAMES[role]} {guests}명")
         e.add_field(
             name=f"{label}  {maximum - r.free(role)}/{maximum}",
             value="\n".join(names) or "신청 대기 중",
@@ -99,6 +116,8 @@ def make_card(r: Raid) -> discord.Embed:
         info.append(f"{r.left}자리 모집 중 · 신청 버튼으로 참여하세요")
     else:
         info.append("취소 시 빈자리 자동 모집")
+    if r.start_at and not r.closed:
+        info.append("출발 5분 전 신청자 멘션")
     if r.characters:
         info.append("신청 시점 전투력 · LOST ARK Open API")
     e.set_footer(text="  ·  ".join(info))
@@ -154,7 +173,12 @@ class RaidButton(ui.Button):
         self.app = app
         self.action = action
         super().__init__(
-            style=style, label=label, emoji=emoji, custom_id="loa:v1:" + action, row=row, disabled=disabled
+            style=style,
+            label=label,
+            emoji=emoji,
+            custom_id="loa:v1:" + action,
+            row=row,
+            disabled=disabled,
         )
 
     async def callback(self, i: discord.Interaction):
@@ -196,7 +220,12 @@ class RaidView(ui.View):
             )
             self.add_item(
                 RaidButton(
-                    app, "job", "캐릭터 변경", S.secondary, 0, disabled=raid is not None and not raid.members
+                    app,
+                    "job",
+                    "캐릭터 변경",
+                    S.secondary,
+                    0,
+                    disabled=raid is not None and not raid.members,
                 )
             )
         if raid and raid.voice:
@@ -209,6 +238,19 @@ class RaidView(ui.View):
                 )
             )
         if raid is None or not raid.closed:
+            filled = raid is not None and not raid.left
+            has_guests = raid is not None and raid.pug_d + raid.pug_s > 0
+            self.add_item(
+                RaidButton(
+                    app,
+                    "pug",
+                    "공팟 인원 수정" if filled and has_guests else "공팟인원추가",
+                    S.primary,
+                    1,
+                    emoji="👥",
+                    disabled=filled and not has_guests,
+                )
+            )
             self.add_item(RaidButton(app, "edit", "모집 수정", S.secondary, 1))
             self.add_item(RaidButton(app, "close", "모집 종료", S.secondary, 1))
         if raid is None or raid.closed:
@@ -379,7 +421,9 @@ class CharacterPicker(ui.View):
         character = self.choices[int(selected)]
         # 오래 열어 둔 메뉴는 현재 목록과 다시 대조한다. 프로필 요청 중 좌석을 잠그지 않는다.
         roster = await self.app.loa.roster(self.link[0])
-        if not any((c.name, c.job, c.role) == (character.name, character.job, self.role) for c in roster):
+        if not any(
+            (c.name, c.job, c.role) == (character.name, character.job, self.role) for c in roster
+        ):
             raise UserError("원정대 목록이 바뀌었어요. 모집글에서 다시 신청해 주세요.")
         profile = await self.app.loa.profile(character)
         await self.app.modify(
@@ -396,6 +440,113 @@ class CharacterPicker(ui.View):
         await failure(i, error)
 
 
+class FormSelect(ui.Select):
+    def to_component_dict(self):
+        # Discord의 모달 선택 목록에는 메시지용 disabled 필드를 보내지 않는다.
+        data = super().to_component_dict()
+        data.pop("disabled", None)
+        return data
+
+
+def select_field(modal, title, choices, default, description=None):
+    options = [
+        discord.SelectOption(label=label, value=str(value), default=str(value) == str(default))
+        for label, value in choices
+    ]
+    select = FormSelect(options=options)
+    modal.add_item(ui.Label(text=title, description=description, component=select))
+    return select
+
+
+def chosen(select):
+    values = select.values
+    if not values:
+        values = [option.value for option in select.options if option.default]
+    if len(values) != 1 or values[0] not in {option.value for option in select.options}:
+        raise UserError("목록에서 한 항목을 선택해 주세요.")
+    return values[0]
+
+
+class PrivateForm(ui.Modal):
+    def __init__(self, app, i, title):
+        super().__init__(title=title, timeout=300)
+        self.app, self.owner, self.channel_id = app, i.user.id, i.channel_id
+        self.used = False
+
+    def claim(self, i):
+        self.app.require_server(i)
+        if (i.user.id, i.channel_id) != (self.owner, self.channel_id) or self.used:
+            raise UserError("본인이 방금 연 창에서만 제출할 수 있어요.")
+        self.used = True
+
+    async def on_error(self, i, error):
+        await failure(i, error)
+
+
+class DepartureForm(PrivateForm):
+    def __init__(self, app, i, size, name, note, voice, notify):
+        super().__init__(app, i, "레이드 출발 일시 · 한국 시간")
+        self.details = size, name, note, voice, notify
+        now = datetime.now(KST)
+        default = (now + timedelta(hours=1, minutes=5)).replace(minute=0)
+        days = []
+        for n in range(25):
+            dt = now + timedelta(days=n)
+            tag = ("오늘 · ", "내일 · ")[n] if n < 2 else ""
+            days.append(
+                (f"{tag}{dt:%Y-%m-%d} ({'월화수목금토일'[dt.weekday()]})", dt.date().isoformat())
+            )
+        self.day = select_field(self, "출발 날짜", days, default.date().isoformat())
+        self.hour = select_field(
+            self, "시 · 24시간제", [(f"{n:02}시", n) for n in range(24)], default.hour
+        )
+        self.minute = select_field(self, "분", [(f"{n:02}분", n) for n in range(0, 60, 5)], 0)
+        self.exact = ui.TextInput(required=False, max_length=16, placeholder="예) 2027-01-16 21:03")
+        self.add_item(
+            ui.Label(
+                text="다른 날짜나 시각 직접 입력",
+                component=self.exact,
+                description="목록에 없을 때만 입력하세요. 적으면 위 선택 대신 이 일시가 적용돼요.",
+            )
+        )
+
+    async def on_submit(self, i):
+        self.claim(i)
+        value = (
+            self.exact.value.strip()
+            or f"{chosen(self.day)} {int(chosen(self.hour)):02}:{int(chosen(self.minute)):02}"
+        )
+        await self.app.post_raid(i, *self.details, start_at=parse_departure(value))
+
+
+class PublicPartyForm(PrivateForm):
+    def __init__(self, app, i, mid, raid):
+        super().__init__(app, i, "공팟 인원 추가 · 수정")
+        self.mid, self.rev = mid, raid.revision
+        self.counts = []
+        for role in (DPS, SUP):
+            current, free = raid.public_count(role), raid.free(role)
+            maximum = current + free
+            choices = [
+                (f"{n}명" + (" · 모두 채우기" if n == maximum and n else ""), n)
+                for n in range(maximum + 1)
+            ]
+            self.counts.append(
+                select_field(
+                    self,
+                    f"공팟 {NAMES[role]} 최종 인원",
+                    choices,
+                    maximum,
+                    f"현재 공팟 {current}명 · 빈자리 {free}개. 기존 공팟 인원을 포함한 합계예요.",
+                )
+            )
+
+    async def on_submit(self, i):
+        self.claim(i)
+        d, s = (int(chosen(c)) for c in self.counts)
+        await self.app.modify(i, self.mid, "pug", (self.rev, d, s))
+
+
 class EditRaid(ui.Modal):
     def __init__(self, app, mid, raid):
         super().__init__(title="모집 수정", timeout=300)
@@ -410,6 +561,11 @@ class EditRaid(ui.Modal):
         self.dps = box("지금 더 필요한 딜러 수", raid.free(DPS), 2)
         self.sup = box("지금 더 필요한 서폿 수", raid.free(SUP), 2)
         self.note = box("모집 조건", raid.note, 120, False)
+        self.departure = (
+            box("한국 시간 · YYYY-MM-DD HH:MM", departure_text(raid.start_at), 16)
+            if raid.start_at
+            else None
+        )
 
     async def on_submit(self, i: discord.Interaction):
         if not (self.dps.value.strip().isdecimal() and self.sup.value.strip().isdecimal()):
@@ -418,7 +574,8 @@ class EditRaid(ui.Modal):
             i,
             self.mid,
             "edit",
-            (self.rev, self.raid_name.value, self.note.value, int(self.dps.value), int(self.sup.value)),
+            (self.rev, self.raid_name.value, self.note.value, int(self.dps.value), int(self.sup.value))
+            + ((self.departure.value,) if self.departure else ()),
         )
 
     async def on_error(self, i, error):
@@ -449,13 +606,14 @@ class MobaClient(discord.Client):
         self.sync_lock = asyncio.Lock()
         self.synced = False
         self.retry_task = None
+        self.reminder_task = None
         self.tree = ac.CommandTree(self)
         self.tree.on_error = failure
         for name, desc, callback in (
             (
                 "모집",
-                "총인원과 레이드를 고르면 딜러와 서폿 자리가 자동으로 열립니다.",
-                self.recruit,
+                "총인원과 모집 종류를 선택해 모바출 또는 날짜를 정한 레이드 모집글을 올려요.",
+                self.choose_type,
             ),
             ("모바출", "4인 또는 8인을 고르고 모이면 바로 출발할 공대를 모집합니다.", self.recruit),
             (
@@ -464,9 +622,17 @@ class MobaClient(discord.Client):
                 self.register_command,
             ),
             ("내캐릭터", "내 캐릭터 목록을 새로 불러와 나에게만 보여 줘요.", self.roster_command),
-            ("연동해제", "이 서버의 대표 캐릭터 등록을 지워요. 기존 신청은 유지돼요.", self.unlink_command),
+            (
+                "연동해제",
+                "이 서버의 대표 캐릭터 등록을 지워요. 기존 신청은 유지돼요.",
+                self.unlink_command,
+            ),
             ("모집설정", "기본 모집 채널과 음성 채널 설정을 확인하거나 변경합니다.", self.configure),
-            ("모집도움말", "모집, 신청, 수정, 출발 방법을 나만 볼 수 있게 표시합니다.", self.help_command),
+            (
+                "모집도움말",
+                "모집, 신청, 수정, 출발 방법을 나만 볼 수 있게 표시합니다.",
+                self.help_command,
+            ),
         ):
             self.tree.add_command(
                 ac.Command(name=name, description=desc, callback=callback), guild=self.scope
@@ -485,12 +651,14 @@ class MobaClient(discord.Client):
         self.add_view(RaidView(self))
         self.report("invite", invite_url(self.appid, self.target))
         self.retry_task = asyncio.create_task(self.retry())
+        self.reminder_task = asyncio.create_task(self.reminders())
 
     async def close(self):
-        if self.retry_task:
-            self.retry_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.retry_task
+        for task in (self.reminder_task, self.retry_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         await self.loa.close()
         await super().close()
 
@@ -543,6 +711,40 @@ class MobaClient(discord.Client):
         if i.guild_id != self.target or i.guild is None:
             raise UserError("이 봇에 연결한 서버에서만 사용할 수 있어요.")
 
+    @ac.rename(size="총인원", mode="종류", name="레이드", note="조건", voice="음성", notify="알림")
+    @ac.choices(
+        size=[ac.Choice(name=f"{n}인", value=n) for n in CAPS],
+        mode=[
+            ac.Choice(name="모바출모집", value="now"),
+            ac.Choice(name="레이드모집", value="scheduled"),
+        ],
+    )
+    @ac.describe(
+        size="4인 (딜러 3 · 서폿 1) 또는 8인 (딜러 6 · 서폿 2)",
+        mode="모바출모집은 즉시 출발, 레이드모집은 다음 창에서 날짜와 시간을 선택해요.",
+        name="레이드와 난이도",
+        note="숙련도, 관문, 참여 조건 등 (선택)",
+        voice="버튼으로 열 기존 음성 채널 (선택)",
+        notify="정원이 찰 때마다 모집 완료 알림 (기본 켜짐). 출발 5분 전 알림은 별도로 작동해요.",
+    )
+    async def choose_type(
+        self,
+        i: discord.Interaction,
+        size: int,
+        mode: str,
+        name: ac.Range[str, 1, 60],
+        note: ac.Range[str, 1, 120] = "",
+        voice: discord.VoiceChannel | None = None,
+        notify: bool = True,
+    ):
+        self.require_server(i)
+        if size not in CAPS or mode not in ("now", "scheduled"):
+            raise UserError("총인원과 모집 종류를 목록에서 선택해 주세요.")
+        if mode == "scheduled":
+            await i.response.send_modal(DepartureForm(self, i, size, name, note, voice, notify))
+            return
+        await self.post_raid(i, size, name, note, voice, notify)
+
     @ac.rename(size="총인원", name="레이드", note="조건", voice="음성", notify="알림")
     @ac.choices(size=[ac.Choice(name=f"{n}인", value=n) for n in CAPS])
     @ac.describe(
@@ -550,7 +752,7 @@ class MobaClient(discord.Client):
         name="레이드와 난이도 (예: 에기르 하드)",
         note="숙련도, 관문, 참여 조건 등 (선택)",
         voice="버튼으로 열 기존 음성 채널 (선택)",
-        notify="처음 정원이 찰 때 공대장과 신청자를 한 번 멘션 (기본 켜짐)",
+        notify="정원이 찰 때마다 공대장과 신청자를 한 번 멘션 (기본 켜짐)",
     )
     async def recruit(
         self,
@@ -561,6 +763,9 @@ class MobaClient(discord.Client):
         voice: discord.VoiceChannel | None = None,
         notify: bool = True,
     ):
+        await self.post_raid(i, size, name, note, voice, notify)
+
+    async def post_raid(self, i, size, name, note, voice, notify, start_at=None):
         self.require_server(i)
         if size not in CAPS:
             raise UserError("총인원은 4인 또는 8인으로 선택해 주세요.")
@@ -569,7 +774,9 @@ class MobaClient(discord.Client):
         dest, default_voice = self.store.settings(self.appid, self.target)
         channel = i.guild.get_channel(dest) if dest else i.channel
         if not isinstance(channel, discord.TextChannel):
-            raise UserError("일반 텍스트 채널에서 실행하거나 /모집설정에서 모집 채널을 다시 지정해 주세요.")
+            raise UserError(
+                "일반 텍스트 채널에서 실행하거나 /모집설정에서 모집 채널을 다시 지정해 주세요."
+            )
         if not can_post(channel, i.user):
             raise UserError("모집글이 올라갈 채널에서 채널 보기와 메시지 보내기 권한이 필요해요.")
         if not channel.permissions_for(i.guild.me).is_superset(BASIC_PERMS):
@@ -593,6 +800,7 @@ class MobaClient(discord.Client):
             note,
             voice.id if voice else None,
             notify,
+            start_at=start_at,
         )
         msg = await channel.send(embed=make_card(r), view=RaidView(self, r), allowed_mentions=NO_PINGS)
         try:
@@ -651,7 +859,13 @@ class MobaClient(discord.Client):
         e = discord.Embed(
             title="⚡ 모바출봇 사용법",
             color=BLUE,
-            description=f"`{CMD}`\n첫 항목인 **총인원**을 선택하고 레이드를 입력하세요.",
+            description=f"`{CMD}`\n**총인원 → 종류 → 레이드** 순서로 입력하세요.",
+        )
+        e.add_field(
+            name="⚡ 모바출모집  /  📅 레이드모집",
+            value="**모바출모집**은 모이는 대로 출발해요. 기존 `/모바출`도 쓸 수 있어요.\n"
+            "**레이드모집**은 날짜와 시각을 한국 시간으로 선택해요. 출발 5분 전, 현재 신청자만 모집 채널에서 한 번에 멘션해요. 종료된 모집은 알리지 않아요.",
+            inline=False,
         )
         e.add_field(
             name="총인원별 자리",
@@ -675,8 +889,8 @@ class MobaClient(discord.Client):
         )
         e.add_field(
             name="취소와 마감",
-            value="취소하면 해당 역할의 한 자리가 다시 열려요. 최초 충원 때 공대장과 신청자를 한 번 호출해요. "
-            "공대장과 관리자는 모집 수정, 종료, 재개 버튼을 사용할 수 있어요.",
+            value="취소하면 해당 역할이 다시 열려요. 다시 찰 때마다 공대장과 현재 신청자에게 모집 완료를 알려요. "
+            "공대장과 관리자는 **공팟인원추가**를 눌러 남은 자리를 채우거나 공팟 인원을 줄일 수 있어요. 출발 시각은 **모집 수정**에서 바꾸세요.",
             inline=False,
         )
         e.add_field(
@@ -762,10 +976,14 @@ class MobaClient(discord.Client):
     async def handle_button(self, i: discord.Interaction, action: str):
         self.require_server(i)
         mid = i.message.id
-        if action in (DPS, SUP, "job", "edit"):
+        if action in (DPS, SUP, "job", "edit", "pug"):
             r = self.store.read(self.appid, self.target, mid, i.channel_id)
             if r.closed:
                 raise UserError("공대장이 종료한 모집이에요.")
+            if action == "pug":
+                r.manager(i.user.id, moderator(i))
+                await i.response.send_modal(PublicPartyForm(self, i, mid, r))
+                return
             if action == "edit":
                 r.manager(i.user.id, moderator(i))
                 await i.response.send_modal(EditRaid(self, mid, r))
@@ -858,21 +1076,93 @@ class MobaClient(discord.Client):
         self.store.mark_sent(self.appid, self.target, mid, r.revision)
         return True
 
+    @staticmethod
+    def recipient_mentions(ids):
+        tags = " ".join(f"<@{uid}>" for uid in ids)
+        allowed = discord.AllowedMentions(
+            everyone=False,
+            roles=False,
+            replied_user=False,
+            users=[discord.Object(id=uid) for uid in ids],
+        )
+        return tags, allowed
+
     async def announce(self, channel, mid, r):
-        # 사용자 입력은 알림 본문에 넣지 않고 공대장과 신청자만 명시적으로 허용한다.
+        # 공대장이 직접 신청해도 멘션은 한 번만 한다.
         ids = list(dict.fromkeys([r.host, *(int(u) for u in r.members)]))
-        mentions = " ".join(f"<@{uid}>" for uid in ids)
+        mentions, allow = self.recipient_mentions(ids)
         msg = f"✅ [모집 완료](https://discord.com/channels/{r.guild}/{r.channel}/{mid})"
         if r.voice:
             msg += f" · <#{r.voice}>"
-        allow = discord.AllowedMentions(
-            everyone=False, roles=False, replied_user=False, users=[discord.Object(id=uid) for uid in ids]
+        msg += (
+            f"  {departure_text(r.start_at)} 출발 (한국 시간)" if r.start_at else "  출발 준비해 주세요!"
         )
         try:
-            await channel.send(f"{msg}  출발 준비해 주세요!\n{mentions}", allowed_mentions=allow)
+            await channel.send(f"{msg}\n{mentions}", allowed_mentions=allow)
             return True
         except (TimeoutError, discord.HTTPException, OSError):
             return False
+
+    async def send_reminder(self, guild, mid):
+        # 신청/취소/수정과 같은 잠금을 잡은 뒤 실제 전송 시점의 신청자와 출발 시각을 다시 읽는다.
+        async with self.lock(mid):
+            try:
+                raid = self.store.read(self.appid, self.target, mid)
+            except UserError:
+                return
+            now = int(time.time())
+            if not raid.needs_reminder(now):
+                return
+            channel = guild.get_channel(raid.channel)
+            if not channel:
+                raise UserError("레이드 알림을 보낼 모집 채널을 찾지 못했어요.")
+            stamp = raid.start_at
+            minutes = (stamp - now + 59) // 60
+            mentions, allowed = self.recipient_mentions([int(uid) for uid in raid.members])
+            link = f"https://discord.com/channels/{raid.guild}/{raid.channel}/{mid}"
+            msg = f"⏰ **출발 {minutes}분 전**  ┃  {safe_text(raid.name)}\n"
+            msg += f"**{departure_text(stamp)}** (한국 시간)  ·  [모집글 열기]({link})"
+            if raid.voice:
+                msg += f"  ·  <#{raid.voice}>"
+            # 같은 예약 시각에 대한 재요청은 같은 nonce를 쓴다. 원본이 삭제되면 답장도 생성되지 않는다.
+            try:
+                await channel.send(
+                    f"{msg}\n{mentions}",
+                    allowed_mentions=allowed,
+                    reference=channel.get_partial_message(mid).to_reference(fail_if_not_exists=True),
+                    nonce=f"{mid:x}-{stamp // 60:x}",
+                )
+            except discord.NotFound as exc:
+                if exc.code == 10008:
+                    self.store.forget(self.appid, self.target, mid)
+                    return
+                raise
+            self.store.mark_reminded(self.appid, self.target, mid, stamp)
+
+    async def reminders(self):
+        await self.wait_until_ready()
+        retry_after = {}
+        while not self.is_closed():
+            try:
+                guild = self.get_guild(self.target)
+                if self.is_ready() and guild:
+                    now = int(time.time())
+                    retry_after = {mid: end for mid, end in retry_after.items() if end > now}
+                    for (mid,) in self.store.due(self.appid, self.target, now):
+                        if mid in retry_after:
+                            continue
+                        try:
+                            await self.send_reminder(guild, mid)
+                        except (UserError, discord.HTTPException, OSError, sqlite3.Error, TimeoutError):
+                            retry_after[mid] = now + 15
+                            self.report(
+                                "warning",
+                                "출발 알림을 보내지 못했어요. 채널 권한을 확인해 주세요. 출발 전까지 재시도합니다.",
+                            )
+            except sqlite3.Error:
+                self.report("warning", "출발 일정을 읽을 수 없어요. 저장소 상태를 확인해 주세요.")
+                await asyncio.sleep(5)
+            await asyncio.sleep(1)
 
     async def retry(self):
         await self.wait_until_ready()

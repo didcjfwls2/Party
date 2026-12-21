@@ -10,11 +10,14 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from dataclasses import InitVar, asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DPS, SUP = "d", "s"
 NAMES = {DPS: "딜러", SUP: "서폿"}
 CAPS = {4: (3, 1), 8: (6, 2)}
+KST = timezone(timedelta(hours=9), "KST")
+REMINDER_SECONDS = 5 * 60
 
 # 각 메뉴를 25개 이하로 유지한다. 표기와 역할 검증은 같은 목록을 공유한다.
 JOB_MENUS = {
@@ -66,6 +69,24 @@ class UserError(Exception):
     """채팅에 그대로 표시해도 되는 오류."""
 
 
+def parse_departure(value: str) -> int:
+    """Discord와 호스팅 국가에 관계없이 한국 표준시로 입력받아 UTC 초로 저장한다."""
+    try:
+        dt = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=KST)
+    except ValueError:
+        raise UserError("한국 시간으로 날짜와 시각을 확인해 주세요. 예) 2027-01-15 21:30") from None
+    stamp = int(dt.timestamp())
+    if stamp <= time.time():
+        raise UserError(
+            "이미 지난 시각이에요. 한국 시간 기준으로 앞으로 출발할 날짜와 시각을 골라 주세요."
+        )
+    return stamp
+
+
+def departure_text(stamp: int) -> str:
+    return datetime.fromtimestamp(stamp, KST).strftime("%Y-%m-%d %H:%M")
+
+
 def character_name(value: str) -> str:
     name = unicodedata.normalize("NFC", value.strip()) if isinstance(value, str) else ""
     if not re.fullmatch(r"[가-힣a-zA-Z0-9]{1,24}", name):
@@ -104,6 +125,11 @@ class Raid:
     characters: dict[str, str] = field(default_factory=dict)
     powers: dict[str, int | None] = field(default_factory=dict)
     changes: dict[str, int] = field(default_factory=dict)
+    # d, s 정원 안에서 디스코드 계정 없이 확보한 공팟 자리. 기존 인원과는 구분한다.
+    pug_d: int = 0
+    pug_s: int = 0
+    start_at: int | None = None
+    reminded_for: int | None = None
     restored: InitVar[bool] = False
 
     def __post_init__(self, restored):
@@ -112,6 +138,8 @@ class Raid:
             raise UserError("총인원은 4인 또는 8인 중에서 선택해 주세요.")
         self.name = clean(self.name, 60, True)
         self.note = clean(self.note, 120)
+        if self.start_at is not None and not restored and self.start_at <= time.time():
+            raise UserError("출발 시각은 현재 시각보다 늦어야 해요.")
         self.validate()
         if self.revision == 0 and self.d + self.s == 0:
             raise UserError("처음 모집할 때는 딜러 또는 서폿이 한 자리 이상 필요해요.")
@@ -132,7 +160,11 @@ class Raid:
 
     def validate(self):
         dmax, smax = self.capacity
-        if not (self.joined(DPS) <= self.d <= dmax and self.joined(SUP) <= self.s <= smax):
+        if (
+            min(self.pug_d, self.pug_s, self.free(DPS), self.free(SUP)) < 0
+            or self.d > dmax
+            or self.s > smax
+        ):
             raise UserError(
                 f"{self.size}인 공대는 딜러 {dmax}명, 서폿 {smax}명까지예요. "
                 f"버튼으로 신청한 딜러 {self.joined(DPS)}명, 서폿 {self.joined(SUP)}명도 정원에 포함돼요."
@@ -141,8 +173,11 @@ class Raid:
     def joined(self, role):
         return list(self.members.values()).count(role)
 
+    def public_count(self, role):
+        return self.pug_d if role == DPS else self.pug_s
+
     def free(self, role):
-        return (self.d if role == DPS else self.s) - self.joined(role)
+        return (self.d if role == DPS else self.s) - self.joined(role) - self.public_count(role)
 
     @property
     def original(self):
@@ -150,7 +185,16 @@ class Raid:
 
     @property
     def left(self):
-        return self.d + self.s - len(self.members)
+        return self.d + self.s - len(self.members) - self.pug_d - self.pug_s
+
+    def needs_reminder(self, now: int) -> bool:
+        return bool(
+            self.start_at is not None
+            and now < self.start_at <= now + REMINDER_SECONDS
+            and self.reminded_for != self.start_at
+            and not self.closed
+            and self.members
+        )
 
     @property
     def filled(self):
@@ -181,7 +225,8 @@ class Raid:
     ):
         user = str(user_id)
         current = self.members.get(user)
-        if action in ("close", "open", "edit"):
+        had_vacancy = self.left > 0
+        if action in ("close", "open", "edit", "pug"):
             self.manager(user_id, moderator)
         if action == "close":
             if self.closed:
@@ -195,20 +240,37 @@ class Raid:
             result = "모집을 다시 열었어요. 남은 자리가 없으면 인원을 수정해 주세요."
         elif self.closed:
             raise UserError("공대장이 종료한 모집이에요.")
+        elif action == "pug":
+            rev, d, s = edit
+            if rev != self.revision:
+                raise UserError("명단이 바뀌었어요. 공팟 버튼을 다시 눌러 남은 자리를 확인해 주세요.")
+            if not (0 <= d <= self.d - self.joined(DPS) and 0 <= s <= self.s - self.joined(SUP)):
+                raise UserError("공팟 인원이 남은 자리를 초과해요. 역할별 빈자리를 확인해 주세요.")
+            self.pug_d, self.pug_s = d, s
+            result = f"공팟 반영 완료 · 딜러 {d}명, 서폿 {s}명 · 남은 자리 {self.left}개"
         elif action == "edit":
-            rev, name, note, d, s = edit
+            rev, name, note, d, s, *time_edit = edit
             if rev != self.revision:
                 raise UserError("수정하는 동안 명단이 바뀌었어요. 최신 모집글에서 다시 수정해 주세요.")
             if d < 0 or s < 0:
                 raise UserError("남은 자리는 0 이상의 정수로 입력해 주세요.")
             name, note = clean(name, 60, True), clean(note, 120)
-            nd, ns = self.joined(DPS) + d, self.joined(SUP) + s
+            nd, ns = self.joined(DPS) + self.pug_d + d, self.joined(SUP) + self.pug_s + s
             if nd > self.capacity[0] or ns > self.capacity[1]:
                 raise UserError(
-                    f"이미 신청한 인원을 포함하면 정원을 초과해요. 남은 자리는 딜러 "
-                    f"{self.capacity[0] - self.joined(DPS)}명, 서폿 "
-                    f"{self.capacity[1] - self.joined(SUP)}명까지 입력할 수 있어요."
+                    f"신청자와 공팟 인원을 포함하면 정원을 초과해요. 남은 자리는 딜러 "
+                    f"{self.capacity[0] - self.joined(DPS) - self.pug_d}명, 서폿 "
+                    f"{self.capacity[1] - self.joined(SUP) - self.pug_s}명까지 입력할 수 있어요."
                 )
+            if (
+                time_edit
+                and self.start_at is not None
+                and time_edit[0].strip() != departure_text(self.start_at)
+            ):
+                new_time = parse_departure(time_edit[0])
+                if new_time != self.start_at:
+                    self.start_at = new_time
+                    self.reminded_for = None
             self.name, self.note, self.d, self.s = name, note, nd, ns
             result = "신청자 명단을 유지하고 모집글을 수정했어요."
         elif action == "cancel":
@@ -224,7 +286,10 @@ class Raid:
             self.changes[user] = self.revision + 1
             result = f"{NAMES[current]} 신청을 취소했어요."
         elif action in NAMES:
-            if expected is not None and expected not in (self.selection(user_id), self.snapshot(user_id)):
+            if expected is not None and expected not in (
+                self.selection(user_id),
+                self.snapshot(user_id),
+            ):
                 raise UserError("이미 신청 내용이 바뀌었어요. 모집 카드에서 다시 선택해 주세요.")
             if character is not None:
                 character = character_name(character)
@@ -233,7 +298,8 @@ class Raid:
                 if power is not None and (type(power) is not int or not 0 <= power < 10**12):
                     raise UserError("전투력 데이터를 확인할 수 없어요.")
                 if any(
-                    k != user and v.casefold() == character.casefold() for k, v in self.characters.items()
+                    k != user and v.casefold() == character.casefold()
+                    for k, v in self.characters.items()
                 ):
                     raise UserError("이 캐릭터는 이미 이 모집에 신청했어요.")
             elif job not in JOBS[action]:
@@ -268,10 +334,9 @@ class Raid:
             raise UserError("이 버튼은 지원하지 않아요.")
         self.revision += 1
         self.validate()
-        alert = not self.closed and self.left == 0 and self.notify and not self.notified
-        # 전송 전에 기록해서 재시도, 재시작, 취소 후 충원 때 중복 호출을 방지한다.
-        if alert:
-            self.notified = True
+        # 빈자리 → 만석 전환만 알린다. 구버전 카드에 남은 notified=True도 다음 충원을 막지 않는다.
+        alert = had_vacancy and self.left == 0 and self.notify and not self.closed
+        self.notified = self.left == 0 and (self.notified or alert)
         return result, alert
 
 
@@ -288,6 +353,7 @@ class Store:
                 modified INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS pending ON cards (bot, guild, dirty);
+            CREATE INDEX IF NOT EXISTS departure ON cards (bot, guild, json_extract(payload, '$.start_at'));
             CREATE TABLE IF NOT EXISTS loa_links (
                 bot INTEGER NOT NULL, guild INTEGER NOT NULL, uid INTEGER NOT NULL,
                 anchor TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY (bot,guild,uid)
@@ -336,7 +402,9 @@ class Store:
         ).fetchone() or (None, None)
 
     def configure(self, bot, guild, channel, voice):
-        self.db.execute("INSERT OR REPLACE INTO destinations VALUES(?,?,?,?)", (bot, guild, channel, voice))
+        self.db.execute(
+            "INSERT OR REPLACE INTO destinations VALUES(?,?,?,?)", (bot, guild, channel, voice)
+        )
 
     def add(self, bot, mid, raid):
         self.db.execute(
@@ -400,6 +468,26 @@ class Store:
         return self.db.execute(
             "SELECT mid FROM cards WHERE bot=? AND guild=? AND dirty=1 ORDER BY modified", (bot, guild)
         ).fetchall()
+
+    def due(self, bot, guild, now):
+        return self.db.execute(
+            """SELECT mid FROM cards WHERE bot=? AND guild=?
+               AND json_extract(payload,'$.start_at') > ?
+               AND json_extract(payload,'$.start_at') <= ?
+               AND json_extract(payload,'$.reminded_for') IS NOT json_extract(payload,'$.start_at')
+               AND NOT json_extract(payload,'$.closed')
+               AND json_extract(payload,'$.members') != '{}'
+               ORDER BY json_extract(payload,'$.start_at')""",
+            (bot, guild, now, now + REMINDER_SECONDS),
+        ).fetchall()
+
+    def mark_reminded(self, bot, guild, mid, stamp):
+        # 명단과 수정 창의 revision은 유지하고 전송이 성공한 출발 시각만 기록한다.
+        self.db.execute(
+            """UPDATE cards SET payload=json_set(payload,'$.reminded_for',?)
+               WHERE bot=? AND guild=? AND mid=? AND json_extract(payload,'$.start_at')=?""",
+            (stamp, bot, guild, mid, stamp),
+        )
 
     def mark_sent(self, bot, guild, mid, revision):
         self.db.execute(
