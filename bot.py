@@ -29,6 +29,8 @@ from raid import (
 )
 
 NO_PINGS = discord.AllowedMentions.none()
+# 새 모집 메시지의 고정 문구만 전체 멘션을 허용한다. 카드 편집과 개인 응답은 항상 차단한다.
+START_PING = discord.AllowedMentions(everyone=True, roles=False, users=False, replied_user=False)
 CONFIRM_SECONDS = 1
 BASIC_PERMS = discord.Permissions(
     view_channel=True, send_messages=True, embed_links=True, read_message_history=True
@@ -612,10 +614,14 @@ class MobaClient(discord.Client):
         for name, desc, callback in (
             (
                 "모집",
-                "총인원과 모집 종류를 선택해 모바출 또는 날짜를 정한 레이드 모집글을 올려요.",
+                "모바출 또는 레이드 모집을 시작해요. 기본으로 모집 채널 전체에 알립니다.",
                 self.choose_type,
             ),
-            ("모바출", "4인 또는 8인을 고르고 모이면 바로 출발할 공대를 모집합니다.", self.recruit),
+            (
+                "모바출",
+                "모이면 바로 출발할 4인 또는 8인 공대를 모집해요. 기본으로 모집 채널 전체에 알립니다.",
+                self.recruit,
+            ),
             (
                 "로아연동",
                 "내 로스트아크 캐릭터명 하나를 등록하거나 변경해요. 소유 인증은 하지 않아요.",
@@ -725,7 +731,7 @@ class MobaClient(discord.Client):
         name="레이드와 난이도",
         note="숙련도, 관문, 참여 조건 등 (선택)",
         voice="버튼으로 열 기존 음성 채널 (선택)",
-        notify="정원이 찰 때마다 모집 완료 알림 (기본 켜짐). 출발 5분 전 알림은 별도로 작동해요.",
+        notify="시작 시 전체 멘션, 만석 시 공대장과 신청자 멘션 (기본 켜짐). 레이드 5분 전 알림은 별도예요.",
     )
     async def choose_type(
         self,
@@ -752,7 +758,7 @@ class MobaClient(discord.Client):
         name="레이드와 난이도 (예: 에기르 하드)",
         note="숙련도, 관문, 참여 조건 등 (선택)",
         voice="버튼으로 열 기존 음성 채널 (선택)",
-        notify="정원이 찰 때마다 공대장과 신청자를 한 번 멘션 (기본 켜짐)",
+        notify="시작 시 전체 멘션, 만석 시 공대장과 신청자 멘션 (기본 켜짐)",
     )
     async def recruit(
         self,
@@ -779,7 +785,8 @@ class MobaClient(discord.Client):
             )
         if not can_post(channel, i.user):
             raise UserError("모집글이 올라갈 채널에서 채널 보기와 메시지 보내기 권한이 필요해요.")
-        if not channel.permissions_for(i.guild.me).is_superset(BASIC_PERMS):
+        permissions = channel.permissions_for(i.guild.me)
+        if not permissions.is_superset(BASIC_PERMS):
             raise UserError(
                 "봇에 채널 보기, 메시지 보내기, 링크 첨부, 메시지 기록 보기 권한을 허용해 주세요."
             )
@@ -802,20 +809,33 @@ class MobaClient(discord.Client):
             notify,
             start_at=start_at,
         )
-        msg = await channel.send(embed=make_card(r), view=RaidView(self, r), allowed_mentions=NO_PINGS)
+        # 실제 게시 채널에서 봇이 가진 권한만 확인한다. 별도 메시지를 만들지 않는다.
+        ping = notify and permissions.mention_everyone
+        kind = "📅 레이드" if r.start_at else "⚡ 모바출"
+        msg = await channel.send(
+            content=f"@everyone  {kind} **{r.size}인 모집 시작**" if ping else None,
+            embed=make_card(r),
+            view=RaidView(self, r),
+            allowed_mentions=START_PING if ping else NO_PINGS,
+        )
         try:
             self.store.add(self.appid, msg.id, r)
         except sqlite3.Error:
             with contextlib.suppress(discord.HTTPException, OSError):
                 await msg.delete()
             raise
-        await tell(
-            i,
+        notice = (
             f"[{size}인 모집글 열기]({msg.jump_url}) · 딜러 {dps}명, 서폿 {support}명 모집 중"
-            "\n공대장도 참가한다면 신청 버튼을 눌러 주세요.",
-            completed=True,
-            public_id=msg.id,
+            "\n공대장도 참가한다면 신청 버튼을 눌러 주세요."
         )
+        missed = notify and (not ping or not msg.mention_everyone)
+        if missed:
+            notice += (
+                f"\n⚠️ 모집글은 올렸지만 전체 멘션이 적용되지 않았어요. <#{channel.id}> 채널의 "
+                "**채널 편집 → 권한**에서 봇에 **@everyone, @here 및 모든 역할 멘션**을 허용해 주세요. "
+                "다음 새 모집부터 적용돼요."
+            )
+        await tell(i, notice, completed=not missed, public_id=msg.id)
 
     @ac.default_permissions(manage_guild=True)
     @ac.rename(destination="모집채널", voice="기본음성", reset="초기화")
@@ -868,6 +888,12 @@ class MobaClient(discord.Client):
             inline=False,
         )
         e.add_field(
+            name="📣 모집 시작 알림",
+            value="새 모집글에만 `@everyone`으로 한 번 알려요. 모집 수정·재개·재충원 때는 전체 알림이 없어요. "
+            "`알림`을 끄면 시작 및 모집 완료 알림이 꺼지고 레이드 5분 전 신청자 알림은 유지돼요.",
+            inline=False,
+        )
+        e.add_field(
             name="총인원별 자리",
             value="**4인**　딜러 3명 · 서폿 1명\n**8인**　딜러 6명 · 서폿 2명\n"
             "처음에는 빈자리로 시작해요. 공대장도 참가하면 직접 신청해 주세요.",
@@ -889,7 +915,7 @@ class MobaClient(discord.Client):
         )
         e.add_field(
             name="취소와 마감",
-            value="취소하면 해당 역할이 다시 열려요. 다시 찰 때마다 공대장과 현재 신청자에게 모집 완료를 알려요. "
+            value="취소하면 해당 역할이 다시 열려요. 알림이 켜져 있으면 다시 찰 때마다 공대장과 현재 신청자에게 모집 완료를 알려요. "
             "공대장과 관리자는 **공팟인원추가**를 눌러 남은 자리를 채우거나 공팟 인원을 줄일 수 있어요. 출발 시각은 **모집 수정**에서 바꾸세요.",
             inline=False,
         )
