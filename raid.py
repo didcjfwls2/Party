@@ -130,6 +130,8 @@ class Raid:
     pug_s: int = 0
     start_at: int | None = None
     reminded_for: int | None = None
+    # 4.1 이전 카드의 기본값은 False. 실제 전송한 시작 문구만 편집 후에도 표시한다.
+    start_tag: bool = False
     restored: InitVar[bool] = False
 
     def __post_init__(self, restored):

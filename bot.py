@@ -57,73 +57,80 @@ def safe_text(value: str) -> str:
     return discord.utils.escape_markdown(value, ignore_links=False)
 
 
-def make_card(r: Raid) -> discord.Embed:
+def role_lines(r: Raid, role: str) -> list[str]:
+    """머릿수와 공개 명단만 표시한다. 게임 캐릭터명은 비공개로 유지한다."""
+    names = []
+    reserved = r.capacity[0 if role == DPS else 1] - r.free(role) - r.joined(role) - r.public_count(role)
+    if reserved:
+        names.append(f"기존 인원 {reserved}명")
+    for uid, chosen in r.members.items():
+        if chosen != role:
+            continue
+        display = safe_text(r.nicknames[uid]) if uid in r.nicknames else f"<@{uid}>"
+        job = safe_text(r.jobs.get(uid, "직업 미선택"))
+        value = r.powers.get(uid)
+        power = str(value) if value is not None else ("확인 불가" if uid in r.characters else "미조회")
+        names.append(f"{display} / {job} / 전투력 {power}")
+    if r.public_count(role):
+        names.append(f"👥 공팟 {NAMES[role]} {r.public_count(role)}명")
+    return names
+
+
+def make_card(r: Raid) -> ui.Container:
+    """폰트 배율은 디스코드에 맡기고, 카드 안에서 H1·H2·본문을 구분한다."""
     if r.closed:
-        title, sub = "🔒 모집 종료", "공대장이 모집을 종료했어요."
-    elif r.left == 0:
+        title = "🔒 모집 종료"
+        call = "공대장이 모집을 종료했어요."
+    elif not r.left:
         title = "✅ 모집 완료"
-        sub = (
-            "**정원이 찼어요. 출발 준비해 주세요!**"
-            if not r.start_at
-            else "**레이드 모집이 완료됐어요.**"
-        )
+        call = "레이드 모집이 완료됐어요." if r.start_at else "정원이 찼어요. 출발 준비해 주세요!"
     else:
         title = "📅 레이드 모집" if r.start_at else ("🔥 막차 한 자리" if r.left == 1 else "⚡ 모바출")
-        parts = []
-        for role, label in ((DPS, "⚔️ 딜러"), (SUP, "💚 서폿")):
-            vacancy = r.free(role)
-            parts.append(f"{label} {vacancy}명" if vacancy else f"{label} 마감")
-        sub = "**" + "　┃　".join(parts) + "**"
-        call = {1: "한 분만 더", 2: "두 분만 더", 3: "세 분만 더"}.get(r.left, f"{r.left}명 더")
-        sub += f"\n{call} 오시면 " + ("정원이 차요!" if r.start_at else "바로 출발해요!")
+        count = {1: "한 분만 더", 2: "두 분만 더", 3: "세 분만 더"}.get(r.left, f"{r.left}명 더")
+        call = f"{count} 오시면 " + ("정원이 차요!" if r.start_at else "바로 출발해요!")
+
+    # 각 제목은 새 줄 맨 앞에서 시작해야 Discord가 헤더로 렌더링한다.
+    heading = [f"# {title} ┃ {safe_text(r.name)}"]
     if r.start_at:
-        sub = f"**📅 {departure_text(r.start_at)} 출발** (한국 시간) · <t:{r.start_at}:R>\n" + sub
-    e = discord.Embed(title=f"{title}  ┃  {safe_text(r.name)}", description=sub, color=r.color)
-    e.add_field(name="공격대 인원", value=f"**{r.filled} / {r.size}명**")
-    e.add_field(name="공대장", value=f"<@{r.host}>")
+        heading.append(f"## 🕒 {departure_text(r.start_at)} 출발")
+        detail = f"한국 시간  ·  <t:{r.start_at}:R>"
+        if not r.closed:
+            detail += "  ·  5분 전 신청자 멘션"
+        heading.append(detail)
+    card = ui.Container(ui.TextDisplay("\n".join(heading)), accent_color=r.color)
+    summary = []
+    labels = ((DPS, "⚔️ 딜러"), (SUP, "💚 서폿"))
+    if r.left and not r.closed:
+        slots = [
+            f"{label} {r.free(role)}명" if r.free(role) else f"{label} 마감" for role, label in labels
+        ]
+        summary.append("### " + "　┃　".join(slots))
+    summary.append(call)
+    summary.append(f"**공격대 인원  {r.filled}/{r.size}명**　·　**공대장** <@{r.host}>")
     if r.voice:
-        e.add_field(name="음성 채널", value=f"<#{r.voice}>")
+        summary.append(f"**음성 채널**  <#{r.voice}>")
     if r.note:
-        e.add_field(name="모집 조건", value=safe_text(r.note), inline=False)
-    for role, label, maximum in ((DPS, "⚔️ 딜러", r.capacity[0]), (SUP, "💚 서폿", r.capacity[1])):
-        names = []
-        for uid, chosen in r.members.items():
-            if chosen == role:
-                display = safe_text(r.nicknames[uid]) if uid in r.nicknames else f"<@{uid}>"
-                job = safe_text(r.jobs.get(uid, "직업 미선택"))
-                # 캐릭터 이름과 원정대 목록은 공개 카드에 넣지 않는다.
-                value = r.powers.get(uid)
-                power = (
-                    str(value)
-                    if value is not None
-                    else ("확인 불가" if uid in r.characters else "미조회")
-                )
-                line = f"{display} / {job} / 전투력 {power}"
-                names.append(line)
-        guests = r.public_count(role)
-        reserved = maximum - r.free(role) - len(names) - guests
-        if reserved:
-            names.insert(0, f"기존 인원 {reserved}명")
-        if guests:
-            names.append(f"👥 공팟 {NAMES[role]} {guests}명")
-        e.add_field(
-            name=f"{label}  {maximum - r.free(role)}/{maximum}",
-            value="\n".join(names) or "신청 대기 중",
-            inline=False,
-        )
-    info = [f"기존 {r.original}명 포함" if r.original else f"{r.size}인 공대"]
+        summary.append(f"**모집 조건**  {safe_text(r.note)}")
+    card.add_item(ui.TextDisplay("\n".join(summary)))
+    card.add_item(ui.Separator())
+    for (role, label), cap in zip(labels, r.capacity):
+        roster = role_lines(r, role)
+        content = "\n".join(roster) if roster else "신청 대기 중"
+        card.add_item(ui.TextDisplay(f"### {label}  {cap - r.free(role)}/{cap}\n{content}"))
+
     if r.closed:
-        info.append("신청 및 취소 잠김")
+        info = "신청 및 취소 잠김"
     elif r.left:
-        info.append(f"{r.left}자리 모집 중 · 신청 버튼으로 참여하세요")
+        info = f"**{r.left}자리 모집 중**  ·  신청 버튼으로 참여하세요"
     else:
-        info.append("취소 시 빈자리 자동 모집")
-    if r.start_at and not r.closed:
-        info.append("출발 5분 전 신청자 멘션")
+        info = "취소 시 빈자리 자동 모집"
+    if r.original:
+        info += f"  ·  기존 {r.original}명 포함"
     if r.characters:
-        info.append("신청 시점 전투력 · LOST ARK Open API")
-    e.set_footer(text="  ·  ".join(info))
-    return e
+        info += "\n신청 시점 전투력  ·  LOST ARK Open API"
+    card.add_item(ui.Separator())
+    card.add_item(ui.TextDisplay(info))
+    return card
 
 
 async def tell(
@@ -171,92 +178,78 @@ async def failure(i, exc):
 
 
 class RaidButton(ui.Button):
-    def __init__(self, app, action, label, style, row, *, disabled=False, emoji=None):
+    def __init__(self, app, action, label, style, *, disabled=False, emoji=None):
         self.app = app
         self.action = action
         super().__init__(
-            style=style,
-            label=label,
-            emoji=emoji,
-            custom_id="loa:v1:" + action,
-            row=row,
-            disabled=disabled,
+            style=style, label=label, emoji=emoji, custom_id="loa:v1:" + action, disabled=disabled
         )
 
     async def callback(self, i: discord.Interaction):
         await self.app.handle_button(i, self.action)
 
 
-class RaidView(ui.View):
-    """기본 뷰가 영구 수신하며, 개별 메시지의 버튼에는 같은 ID를 사용한다."""
+class RaidView(ui.LayoutView):
+    """색상 테두리를 유지하는 텍스트 카드와 기존 ID의 버튼 두 줄."""
 
     def __init__(self, app, raid=None):
         super().__init__(timeout=None if raid is None else 120)
+        if raid is not None:
+            if raid.start_tag:
+                kind = "📅 레이드" if raid.start_at else "⚡ 모바출"
+                self.add_item(ui.TextDisplay(f"@everyone  {kind} **{raid.size}인 모집 시작**"))
+            self.add_item(make_card(raid))
+
         S = discord.ButtonStyle
         if raid is None or not raid.closed:
+            members = ui.ActionRow()
             for role, label, emoji, style in (
                 (DPS, "딜러", "⚔️", S.primary),
                 (SUP, "서폿", "💚", S.success),
             ):
                 full = raid is not None and raid.free(role) == 0
-                self.add_item(
+                members.add_item(
                     RaidButton(
                         app,
                         role,
                         label + (" 마감" if full else " 신청"),
                         style,
-                        0,
                         disabled=full,
                         emoji=emoji,
                     )
                 )
-            self.add_item(
-                RaidButton(
-                    app,
-                    "cancel",
-                    "신청 취소",
-                    S.secondary,
-                    0,
-                    disabled=raid is not None and not raid.members,
-                )
-            )
-            self.add_item(
-                RaidButton(
-                    app,
-                    "job",
-                    "캐릭터 변경",
-                    S.secondary,
-                    0,
-                    disabled=raid is not None and not raid.members,
-                )
-            )
+            empty = raid is not None and not raid.members
+            members.add_item(RaidButton(app, "cancel", "신청 취소", S.secondary, disabled=empty))
+            members.add_item(RaidButton(app, "job", "캐릭터 변경", S.secondary, disabled=empty))
+            self.add_item(members)
+
+        controls = ui.ActionRow()
         if raid and raid.voice:
-            self.add_item(
+            controls.add_item(
                 ui.Button(
                     label="음성 채널 열기",
                     emoji="🔊",
-                    row=1,
                     url=f"https://discord.com/channels/{raid.guild}/{raid.voice}",
                 )
             )
         if raid is None or not raid.closed:
             filled = raid is not None and not raid.left
             has_guests = raid is not None and raid.pug_d + raid.pug_s > 0
-            self.add_item(
+            controls.add_item(
                 RaidButton(
                     app,
                     "pug",
                     "공팟 인원 수정" if filled and has_guests else "공팟인원추가",
                     S.primary,
-                    1,
                     emoji="👥",
                     disabled=filled and not has_guests,
                 )
             )
-            self.add_item(RaidButton(app, "edit", "모집 수정", S.secondary, 1))
-            self.add_item(RaidButton(app, "close", "모집 종료", S.secondary, 1))
+            controls.add_item(RaidButton(app, "edit", "모집 수정", S.secondary))
+            controls.add_item(RaidButton(app, "close", "모집 종료", S.secondary))
         if raid is None or raid.closed:
-            self.add_item(RaidButton(app, "open", "모집 재개", S.primary, 1))
+            controls.add_item(RaidButton(app, "open", "모집 재개", S.primary))
+        self.add_item(controls)
 
     async def on_error(self, i, error, item):
         await failure(i, error)
@@ -811,13 +804,12 @@ class MobaClient(discord.Client):
         )
         # 실제 게시 채널에서 봇이 가진 권한만 확인한다. 별도 메시지를 만들지 않는다.
         ping = notify and permissions.mention_everyone
-        kind = "📅 레이드" if r.start_at else "⚡ 모바출"
+        r.start_tag = ping
         msg = await channel.send(
-            content=f"@everyone  {kind} **{r.size}인 모집 시작**" if ping else None,
-            embed=make_card(r),
             view=RaidView(self, r),
             allowed_mentions=START_PING if ping else NO_PINGS,
         )
+        r.start_tag = ping and msg.mention_everyone
         try:
             self.store.add(self.appid, msg.id, r)
         except sqlite3.Error:
@@ -1091,8 +1083,14 @@ class MobaClient(discord.Client):
 
     async def redraw(self, channel, mid, r):
         try:
+            # 4.1 이하의 기존 메시지도 같은 ID로 새 레이아웃으로 바꾼다.
+            # 내용과 첨부 항목을 비워야 V2로 전환할 수 있다. 편집 때는 누구도 멘션하지 않는다.
             await channel.get_partial_message(mid).edit(
-                embed=make_card(r), view=RaidView(self, r), allowed_mentions=NO_PINGS
+                content=None,
+                embeds=[],
+                attachments=[],
+                view=RaidView(self, r),
+                allowed_mentions=NO_PINGS,
             )
         except discord.NotFound:
             self.store.forget(self.appid, self.target, mid)
