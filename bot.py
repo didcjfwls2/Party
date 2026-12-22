@@ -13,7 +13,6 @@ from discord import app_commands as ac
 from discord import ui
 from lostark import KEY_HELP, LostArk
 from raid import (
-    BLUE,
     CAPS,
     DPS,
     JOB_MENUS,
@@ -35,7 +34,7 @@ CONFIRM_SECONDS = 1
 BASIC_PERMS = discord.Permissions(
     view_channel=True, send_messages=True, embed_links=True, read_message_history=True
 )
-CMD = "/모집 총인원:8인 종류:레이드모집 레이드:에기르 하드"
+COMMAND_LABELS = "/모바출 · /파티모집 · /캐릭연동"
 
 
 def invite_url(app_id: int, guild_id: int) -> str:
@@ -296,10 +295,35 @@ class JobPicker(ui.View):
         await failure(i, error)
 
 
-class LinkModal(ui.Modal):
-    """처음 신청하는 사람은 별도 명령 없이 캐릭터 하나만 입력하면 된다."""
+class LinkControls(ui.View):
+    """연동 당사자만, 이 창을 열 때 확인한 등록 건만 해제할 수 있다."""
 
-    def __init__(self, app, i, mid, role, expected):
+    def __init__(self, app, i, link):
+        super().__init__(timeout=180)
+        self.app, self.owner, self.channel_id = app, i.user.id, i.channel_id
+        self.link = link
+
+    @ui.button(label="연동 해제", style=discord.ButtonStyle.danger)
+    async def unlink(self, i: discord.Interaction, button: ui.Button):
+        self.app.require_server(i)
+        if self.owner != i.user.id or self.channel_id != i.channel_id:
+            raise UserError("본인이 연 캐릭터 연동 창에서만 사용할 수 있어요.")
+        if self.is_finished() or self.app.my_link(i) != self.link:
+            raise UserError("연동 정보가 바뀌었어요. /캐릭연동을 다시 실행해 주세요.")
+        self.app.store.relink(self.app.appid, self.app.target, self.owner, None, self.link)
+        self.app.loa.forget(self.link[0])
+        self.stop()
+        await i.response.defer(thinking=False)
+        await tell(i, "연동 해제 완료 · 기존 신청은 유지돼요.", completed=True, from_picker=True)
+
+    async def on_error(self, i, error, item):
+        await failure(i, error)
+
+
+class LinkModal(ui.Modal):
+    """처음 연동할 때 명령어와 카드에서 같은 입력 창을 사용한다."""
+
+    def __init__(self, app, i, mid=None, role=None, expected=None):
         super().__init__(title="내 로스트아크 캐릭터 연동", timeout=180)
         self.app, self.owner, self.channel_id = app, i.user.id, i.channel_id
         self.mid, self.role, self.expected = mid, role, expected
@@ -316,6 +340,9 @@ class LinkModal(ui.Modal):
         self.app.require_server(i)
         if i.user.id != self.owner or i.channel_id != self.channel_id:
             raise UserError("본인이 열었던 신청창만 사용할 수 있어요.")
+        if self.mid is None:
+            await self.app.finish_link(i, self.name.value, None)
+            return
         await i.response.defer(ephemeral=True, thinking=True)
         link, roster = await self.app.register(i, self.name.value, None)
         await self.app.present(i, self.mid, self.role, self.expected, link, roster)
@@ -604,33 +631,22 @@ class MobaClient(discord.Client):
         self.reminder_task = None
         self.tree = ac.CommandTree(self)
         self.tree.on_error = failure
+        # 이 서버의 봇 명령어 목록 전체를 동기화한다. 별칭이나 전역 명령어는 등록하지 않는다.
         for name, desc, callback in (
-            (
-                "모집",
-                "모바출 또는 레이드 모집을 시작해요. 기본으로 모집 채널 전체에 알립니다.",
-                self.choose_type,
-            ),
             (
                 "모바출",
                 "모이면 바로 출발할 4인 또는 8인 공대를 모집해요. 기본으로 모집 채널 전체에 알립니다.",
                 self.recruit,
             ),
             (
-                "로아연동",
-                "내 로스트아크 캐릭터명 하나를 등록하거나 변경해요. 소유 인증은 하지 않아요.",
+                "파티모집",
+                "모바출 또는 날짜와 시간을 정하는 레이드 모집을 시작해요. 기본으로 모집 채널 전체에 알립니다.",
+                self.choose_type,
+            ),
+            (
+                "캐릭연동",
+                "로스트아크 캐릭터를 등록하거나 변경해요. 이름을 비우면 내 연동 상태를 확인해요.",
                 self.register_command,
-            ),
-            ("내캐릭터", "내 캐릭터 목록을 새로 불러와 나에게만 보여 줘요.", self.roster_command),
-            (
-                "연동해제",
-                "이 서버의 대표 캐릭터 등록을 지워요. 기존 신청은 유지돼요.",
-                self.unlink_command,
-            ),
-            ("모집설정", "기본 모집 채널과 음성 채널 설정을 확인하거나 변경합니다.", self.configure),
-            (
-                "모집도움말",
-                "모집, 신청, 수정, 출발 방법을 나만 볼 수 있게 표시합니다.",
-                self.help_command,
             ),
         ):
             self.tree.add_command(
@@ -704,7 +720,7 @@ class MobaClient(discord.Client):
                     )
                     return
                 self.synced = True
-            self.report("online", f"{guild.name[:25]}  ·  /모집 명령어를 사용할 수 있어요.")
+            self.report("online", f"{guild.name[:25]}  ·  {COMMAND_LABELS}")
 
     def require_server(self, i):
         if i.guild_id != self.target or i.guild is None:
@@ -774,7 +790,9 @@ class MobaClient(discord.Client):
         channel = i.guild.get_channel(dest) if dest else i.channel
         if not isinstance(channel, discord.TextChannel):
             raise UserError(
-                "일반 텍스트 채널에서 실행하거나 /모집설정에서 모집 채널을 다시 지정해 주세요."
+                "저장된 모집 채널을 찾을 수 없어요. 채널과 봇의 보기 권한을 확인해 주세요."
+                if dest
+                else "일반 텍스트 채널에서 실행해 주세요."
             )
         if not can_post(channel, i.user):
             raise UserError("모집글이 올라갈 채널에서 채널 보기와 메시지 보내기 권한이 필요해요.")
@@ -786,7 +804,9 @@ class MobaClient(discord.Client):
         if voice is None and default_voice:
             voice = i.guild.get_channel(default_voice)
             if not isinstance(voice, discord.VoiceChannel):
-                raise UserError("기본 음성 채널을 찾을 수 없어요. /모집설정에서 변경해 주세요.")
+                raise UserError(
+                    "기본 음성 채널을 찾을 수 없어요. 모집할 때 음성 옵션에서 채널을 직접 선택해 주세요."
+                )
         if voice and (voice.guild.id != self.target or not voice.permissions_for(i.user).view_channel):
             raise UserError("이 서버에서 볼 수 있는 음성 채널을 선택해 주세요.")
         r = Raid(
@@ -829,95 +849,6 @@ class MobaClient(discord.Client):
             )
         await tell(i, notice, completed=not missed, public_id=msg.id)
 
-    @ac.default_permissions(manage_guild=True)
-    @ac.rename(destination="모집채널", voice="기본음성", reset="초기화")
-    @ac.describe(
-        destination="모집글을 항상 게시할 텍스트 채널",
-        voice="별도로 지정하지 않을 때 표시할 음성 채널",
-        reset="기존 설정을 비운 뒤 선택한 값을 적용합니다",
-    )
-    async def configure(
-        self,
-        i: discord.Interaction,
-        destination: discord.TextChannel | None = None,
-        voice: discord.VoiceChannel | None = None,
-        reset: bool = False,
-    ):
-        self.require_server(i)
-        if not i.permissions.manage_guild:
-            raise UserError("서버 관리 권한이 필요해요.")
-        dest, vc = (None, None) if reset else self.store.settings(self.appid, self.target)
-        if destination:
-            if not destination.permissions_for(i.guild.me).is_superset(BASIC_PERMS):
-                raise UserError(
-                    "봇에 채널 보기, 메시지 보내기, 링크 첨부, 메시지 기록 보기 권한을 먼저 허용해 주세요."
-                )
-            dest = destination.id
-        if voice:
-            vc = voice.id
-        changed = reset or destination is not None or voice is not None
-        if changed:
-            self.store.configure(self.appid, self.target, dest, vc)
-        where = f"<#{dest}>" if dest else "명령어를 사용한 텍스트 채널"
-        audio = f"<#{vc}>" if vc else "모집할 때 직접 선택"
-        await tell(
-            i,
-            f"**모집 채널**　{where}\n**기본 음성**　{audio}\n새로 만드는 모집글부터 적용돼요.",
-            completed=changed,
-        )
-
-    async def help_command(self, i: discord.Interaction):
-        self.require_server(i)
-        e = discord.Embed(
-            title="⚡ 모바출봇 사용법",
-            color=BLUE,
-            description=f"`{CMD}`\n**총인원 → 종류 → 레이드** 순서로 입력하세요.",
-        )
-        e.add_field(
-            name="⚡ 모바출모집  /  📅 레이드모집",
-            value="**모바출모집**은 모이는 대로 출발해요. 기존 `/모바출`도 쓸 수 있어요.\n"
-            "**레이드모집**은 날짜와 시각을 한국 시간으로 선택해요. 출발 5분 전, 현재 신청자만 모집 채널에서 한 번에 멘션해요. 종료된 모집은 알리지 않아요.",
-            inline=False,
-        )
-        e.add_field(
-            name="📣 모집 시작 알림",
-            value="새 모집글에만 `@everyone`으로 한 번 알려요. 모집 수정·재개·재충원 때는 전체 알림이 없어요. "
-            "`알림`을 끄면 시작 및 모집 완료 알림이 꺼지고 레이드 5분 전 신청자 알림은 유지돼요.",
-            inline=False,
-        )
-        e.add_field(
-            name="총인원별 자리",
-            value="**4인**　딜러 3명 · 서폿 1명\n**8인**　딜러 6명 · 서폿 2명\n"
-            "처음에는 빈자리로 시작해요. 공대장도 참가하면 직접 신청해 주세요.",
-            inline=False,
-        )
-        e.add_field(
-            name="내 캐릭터로 신청",
-            value=(
-                "`/로아연동 캐릭터명:포강이는외로워`로 본인 캐릭터 한 개를 등록하세요. 첫 신청 때 바로 등록해도 돼요. "
-                "**딜러 신청** 또는 **서폿 신청**을 누르면 내게만 목록이 열려요. 선택하면 디코 이름 기준으로 "
-                "`차분 / 블레이드 / 전투력 9295` 형식의 정보가 공개돼요. "
-                "**캐릭터 변경**으로 만석에도 교체하거나 같은 캐릭터를 다시 선택해 전투력을 갱신할 수 있어요."
-                "\n`/내캐릭터`로 목록 갱신 · `/연동해제`로 연결 삭제. 닉네임 기반 등록이며 소유 인증은 하지 않아요."
-                if self.loa.enabled
-                else "운영자가 로아 API 키를 설정하기 전에는 **딜러 신청** 또는 **서폿 신청**에서 직업을 직접 선택해요. "
-                "전투력은 미조회로 표시돼요. 만석이어도 **캐릭터 변경**으로 직업을 바꿀 수 있어요."
-            ),
-            inline=False,
-        )
-        e.add_field(
-            name="취소와 마감",
-            value="취소하면 해당 역할이 다시 열려요. 알림이 켜져 있으면 다시 찰 때마다 공대장과 현재 신청자에게 모집 완료를 알려요. "
-            "공대장과 관리자는 **공팟인원추가**를 눌러 남은 자리를 채우거나 공팟 인원을 줄일 수 있어요. 출발 시각은 **모집 수정**에서 바꾸세요.",
-            inline=False,
-        )
-        e.add_field(
-            name="서버 관리",
-            value="`/모집설정`으로 모집글 전용 채널과 기본 음성 채널을 지정할 수 있어요.",
-            inline=False,
-        )
-        await i.response.send_message(embed=e, ephemeral=True)
-
     def my_link(self, i):
         self.require_server(i)
         return self.store.link(self.appid, self.target, i.user.id)
@@ -939,46 +870,29 @@ class MobaClient(discord.Client):
         return link, roster
 
     @ac.rename(name="캐릭터명")
-    @ac.describe(name="본인 캐릭터 이름 한 개를 적으세요. 디코 ID와 함께 저장하고 재등록 시 교체합니다.")
-    async def register_command(self, i: discord.Interaction, name: ac.Range[str, 1, 24]):
+    @ac.describe(name="내 캐릭터 이름 한 개를 입력해 등록하거나 바꿔요. 비워 두면 연동 창이 열려요.")
+    async def register_command(self, i: discord.Interaction, name: ac.Range[str, 1, 24] = ""):
         previous = self.my_link(i)
+        if name:
+            await self.finish_link(i, name, previous)
+        elif previous:
+            await i.response.send_message(
+                f"**내 대표 캐릭터　{previous[0]}**\n"
+                "변경하려면 `/캐릭연동`에서 새 캐릭터명을 입력하세요. "
+                "연동을 해제해도 이미 신청한 자리는 유지돼요.",
+                ephemeral=True,
+                allowed_mentions=NO_PINGS,
+                view=LinkControls(self, i, previous),
+            )
+        elif not self.loa.enabled:
+            raise UserError(KEY_HELP)
+        else:
+            await i.response.send_modal(LinkModal(self, i))
+
+    async def finish_link(self, i, name, previous):
         await i.response.defer(ephemeral=True, thinking=True)
         link, roster = await self.register(i, name, previous)
         await tell(i, f"✅ {link[0]} 연동 완료 · 캐릭터 {len(roster)}개", completed=True)
-
-    async def roster_command(self, i: discord.Interaction):
-        link = self.my_link(i)
-        if not link:
-            raise UserError("먼저 `/로아연동`으로 본인 캐릭터명 한 개를 등록하세요.")
-        await i.response.defer(ephemeral=True, thinking=True)
-        roster = await self.loa.roster(link[0], refresh=True)
-        self.check_link(i, link)
-        lines = [f"**{link[0]}** 기준 · {len(roster)}개 · 나만 보는 목록\n"]
-        for role in (DPS, SUP):
-            group = [c for c in roster if c.role == role]
-            lines.append(f"**{NAMES[role]} {len(group)}개**")
-            lines.extend(f"{c.name} / {c.job}" for c in group)
-        lines.append("\n모집글에서 신청할 캐릭터를 선택하면 전투력을 조회해요.")
-        # 응답 길이 한도를 넘어가는 큰 계정도 뒷부분을 공개 채널에 보내지 않는다.
-        text = ""
-        chunks = []
-        for line in lines:
-            if len(text) + len(line) > 1860:
-                chunks.append(text)
-                text = ""
-            text += line + "\n"
-        await tell(i, chunks[0] if chunks else text)
-        if chunks:
-            for part in chunks[1:] + [text]:
-                await i.followup.send(part, ephemeral=True, allowed_mentions=NO_PINGS)
-
-    async def unlink_command(self, i: discord.Interaction):
-        link = self.my_link(i)
-        if not link:
-            raise UserError("현재 등록된 캐릭터가 없어요.")
-        self.store.relink(self.appid, self.target, i.user.id, None, link)
-        self.loa.forget(link[0])
-        await tell(i, "연동 해제 완료 · 기존 신청은 유지돼요.", completed=True)
 
     async def present(self, i, mid, role, expected, link, roster):
         self.check_link(i, link)
@@ -986,7 +900,7 @@ class MobaClient(discord.Client):
         if not choices:
             raise UserError(
                 f"등록은 완료됐어요. 원정대에 {NAMES[role]} 캐릭터가 없어요. "
-                "`/내캐릭터`로 확인하거나 `/로아연동`으로 대표 캐릭터를 바꾸세요."
+                "`/캐릭연동`에 다른 대표 캐릭터명을 입력하거나 신청 역할을 바꿔 주세요."
             )
         picker = CharacterPicker(self, mid, i.user.id, i.channel_id, role, expected, link, choices)
         await i.edit_original_response(content=picker.message(), view=picker, allowed_mentions=NO_PINGS)
@@ -1094,7 +1008,9 @@ class MobaClient(discord.Client):
             )
         except discord.NotFound:
             self.store.forget(self.appid, self.target, mid)
-            raise UserError("삭제된 모집글이에요. /모집으로 다시 만들어 주세요.") from None
+            raise UserError(
+                "삭제된 모집글이에요. /파티모집 또는 /모바출로 다시 만들어 주세요."
+            ) from None
         except (TimeoutError, discord.HTTPException, OSError):
             return False
         self.store.mark_sent(self.appid, self.target, mid, r.revision)

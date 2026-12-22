@@ -37,7 +37,9 @@ def numeric(value) -> Decimal | None:
     if not isinstance(value, (str, int, float, Decimal)):
         return None
     raw = str(value).strip()
-    if len(raw) > 32 or not re.fullmatch(r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]+)?", raw):
+    if len(raw) > 32 or not re.fullmatch(
+        r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]+)?", raw
+    ):
         return None
     return Decimal(raw.replace(",", ""))
 
@@ -99,7 +101,9 @@ def parse_profile(data, expected):
         or char.job != expected.job
         or (char.server and expected.server and char.server != expected.server)
     ):
-        raise UserError("목록과 캐릭터 정보가 달라졌어요. /내캐릭터로 새로고침해 주세요.")
+        raise UserError(
+            "목록과 캐릭터 정보가 달라졌어요. /캐릭연동에 대표 캐릭터명을 다시 입력해 주세요."
+        )
     raw = numeric(data.get("CombatPower"))
     return Profile(char, int(raw) if raw is not None else None)
 
@@ -172,7 +176,9 @@ class LostArk:
                     if status == 429:
                         raise UserError("로아 API 조회 한도를 다 썼어요. 1분 뒤 다시 시도해 주세요.")
                     if status in (401, 403):
-                        raise UserError("로아 API 인증에 실패했어요. 운영자가 API 키와 권한을 확인해 주세요.")
+                        raise UserError(
+                            "로아 API 인증에 실패했어요. 운영자가 API 키와 권한을 확인해 주세요."
+                        )
                     if status in (204, 400, 404):
                         raise UserError(MISSING)
                     if status != 200:

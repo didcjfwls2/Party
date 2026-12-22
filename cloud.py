@@ -8,7 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
-from bot import MobaClient
+from bot import COMMAND_LABELS, MobaClient
 from lostark import clean_key
 from raid import Store, UserError
 from runtime import guild_number, run_session, token_value
@@ -30,7 +30,7 @@ def check() -> int:
     try:
         client = MobaClient(123456789012345678, store, lambda *_: None)
         commands = [c.name for c in client.tree.get_commands(guild=client.scope)]
-        if set(commands) != {"모집", "모바출", "모집설정", "모집도움말", "로아연동", "내캐릭터", "연동해제"}:
+        if commands != ["모바출", "파티모집", "캐릭연동"] or client.tree.get_commands():
             raise RuntimeError("명령어를 확인하세요.")
         print("명령어 검사 완료  " + "  ".join("/" + c for c in commands))
     finally:
@@ -60,7 +60,7 @@ def start(stop: threading.Event) -> int:
         if kind == "error":
             failed = True
         if kind == "online":
-            print("연결 완료 · /모집 명령어를 사용할 수 있어요.", flush=True)
+            print(f"연결 완료 · {COMMAND_LABELS}", flush=True)
         elif kind == "wait" and invite:
             print("봇 초대와 서버 ID를 확인하세요. 초대 주소", invite, flush=True)
         elif kind != "done" and message:
